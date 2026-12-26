@@ -141,10 +141,6 @@ else
     env_set WARP_SOCKS_PASSWORD "$(gen_secret 20)"
   fi
 
-  # 沙箱默认最多用 2 核，超过服务器核数时 Docker 会拒绝启动
-  cores=$(nproc 2>/dev/null || echo 2)
-  if [ "$cores" -lt 2 ]; then env_set SANDBOX_CPUS "$cores"; fi
-
   # 命令行传入的环境变量优先（免交互部署）
   for key in LICENSE_KEY ADMIN_PASSWORD ADMIN_JWT_SECRET MYSQL_PASSWORD GATEWAY_PORT IMAGE_REPO IMAGE_TAG SANDBOX_IMAGE_REPO SANDBOX_IMAGE_TAG; do
     if [ -n "${!key:-}" ]; then env_set "$key" "${!key}"; fi
@@ -184,6 +180,13 @@ fi
 if [ -z "$(env_get WARP_SOCKS_PASSWORD)" ]; then
   env_set WARP_SOCKS_PASSWORD "$(gen_secret 20)"
   info "已自动补全随机 WARP_SOCKS_PASSWORD"
+fi
+
+# 沙箱默认最多用 2 核，超过服务器核数时 Docker 会拒绝启动
+cores=$(nproc 2>/dev/null || echo 2)
+if [ "$cores" -lt 2 ] && [ -z "$(env_get SANDBOX_CPUS)" ]; then
+  env_set SANDBOX_CPUS "$cores"
+  info "服务器只有 ${cores} 核，已把 SANDBOX_CPUS 设为 ${cores}"
 fi
 
 for key in MYSQL_PORT REDIS_PORT REDIS_DB; do
