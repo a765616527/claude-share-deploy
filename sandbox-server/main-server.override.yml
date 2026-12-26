@@ -1,0 +1,7 @@
+# 用在主服务器上：停用本机的沙箱和它的联网出口，改用另一台服务器上的沙箱。
+# 在部署目录执行：cp sandbox-server/main-server.override.yml docker-compose.override.yml
+services:
+  sandbox:
+    profiles: ["disabled"]
+  warp:
+    profiles: ["disabled"]

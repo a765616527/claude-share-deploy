@@ -1,0 +1,234 @@
+# claude-share 部署文件。
+# 不需要修改这个文件：所有配置都在同目录的 .env 里（模板见 .env.example）。
+# 首次部署直接运行 ./install.sh，日常升级运行 ./update.sh。
+# OAuth / 审计限速 / 计次接口部署后在管理台「设置」页面配置。
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: claude-share-mysql
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-authentication-plugin=caching_sha2_password
+      - --max-connections=200
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_PASSWORD:-claude123456}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-claude_gateway}
+    volumes:
+      - ./data/mysql:/var/lib/mysql
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - mysqladmin ping -h 127.0.0.1 -uroot -p"$$MYSQL_ROOT_PASSWORD" --silent
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  redis:
+    image: redis:7-alpine
+    container_name: claude-share-redis
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    command:
+      - sh
+      - -c
+      - 'if [ -n "$$REDIS_PASSWORD" ]; then exec redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"; else exec redis-server --appendonly yes; fi'
+    volumes:
+      - ./data/redis:/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'if [ -n "$$REDIS_PASSWORD" ]; then redis-cli -a "$$REDIS_PASSWORD" --no-auth-warning ping; else redis-cli ping; fi | grep -q PONG'
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  warp:
+    image: ${WARP_IMAGE_REPO:-caomingjun/warp}:${WARP_IMAGE_TAG:-latest}
+    container_name: claude-share-warp
+    restart: unless-stopped
+    device_cgroup_rules:
+      - 'c 10:200 rwm'
+    cap_add:
+      - MKNOD
+      - AUDIT_WRITE
+      - NET_ADMIN
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=0
+      - net.ipv4.conf.all.src_valid_mark=1
+    cpus: 0.5
+    mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 128
+    networks:
+      warp_wan_net:
+        priority: 1000
+      egress_net:
+        priority: 100
+    environment:
+      WARP_SLEEP: 3
+      WARP_LICENSE_KEY: ${WARP_LICENSE:-}
+      WARP_SOCKS_USER: ${WARP_SOCKS_USER:-warp}
+      WARP_SOCKS_PASSWORD: ${WARP_SOCKS_PASSWORD:-}
+      GOST_ARGS: -L ${WARP_SOCKS_PASSWORD:+${WARP_SOCKS_USER:-warp}:${WARP_SOCKS_PASSWORD}@}:1080
+    volumes:
+      - ./data/warp:/var/lib/cloudflare-warp
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'if [ -n "$$WARP_SOCKS_PASSWORD" ]; then curl -fsS -m 5 --socks5-hostname "$${WARP_SOCKS_USER:-warp}:$$WARP_SOCKS_PASSWORD@127.0.0.1:1080" https://www.cloudflare.com/cdn-cgi/trace; else curl -fsS -m 5 --socks5-hostname 127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace; fi | grep -Eq "warp=(on|plus)"'
+      interval: 30s
+      timeout: 10s
+      retries: 6
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  sandbox:
+    image: ${SANDBOX_IMAGE_REPO:-arxuan123/claude-share-sandbox}:${SANDBOX_IMAGE_TAG:-latest}
+    container_name: claude-share-sandbox
+    restart: unless-stopped
+    # 可选：宿主机安装了 gVisor 时取消下一行注释以启用用户态内核强隔离
+    # runtime: runsc
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./sandbox-seccomp.json
+      - apparmor=unconfined
+    cap_drop:
+      - ALL
+    cap_add:
+      - SYS_ADMIN
+      - NET_ADMIN
+      - SETUID
+      - SETGID
+      - SETPCAP
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - KILL
+    cpus: ${SANDBOX_CPUS:-2}
+    mem_limit: ${SANDBOX_MEMORY:-2g}
+    memswap_limit: ${SANDBOX_MEMORY:-2g}
+    pids_limit: 640
+    networks:
+      - sandbox_net
+      - egress_net
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      SANDBOX_ADDR: 0.0.0.0:8090
+      SANDBOX_DATA_DIR: /var/lib/claude-sandbox
+      SANDBOX_TOKEN: ${SANDBOX_TOKEN:-}
+      SANDBOX_MAX_CONCURRENT_EXEC: ${SANDBOX_MAX_CONCURRENT_EXEC:-4}
+      SANDBOX_MAX_TOTAL_BYTES: ${SANDBOX_MAX_TOTAL_BYTES:-5368709120}
+      SANDBOX_MAX_SESSION_BYTES: ${SANDBOX_MAX_SESSION_BYTES:-536870912}
+      SANDBOX_MAX_SESSION_FILES: ${SANDBOX_MAX_SESSION_FILES:-20000}
+      SANDBOX_HOME_CLEANUP_MINUTES: ${SANDBOX_HOME_CLEANUP_MINUTES:-60}
+      # 沙箱受控联网总开关（默认开启；设为 false 后网关与沙箱同时关闭联网）
+      SANDBOX_EGRESS_ENABLED: ${SANDBOX_EGRESS_ENABLED:-true}
+      SANDBOX_EGRESS_PROXY_URL: ${SANDBOX_EGRESS_PROXY_URL:-socks5://warp:1080}
+      SANDBOX_EGRESS_PROXY_USER: ${WARP_SOCKS_USER:-warp}
+      SANDBOX_EGRESS_PROXY_PASSWORD: ${WARP_SOCKS_PASSWORD:-}
+      SANDBOX_EGRESS_ALLOW_RAW_IP: ${SANDBOX_EGRESS_ALLOW_RAW_IP:-false}
+      SANDBOX_EGRESS_ALLOWED_PORTS: ${SANDBOX_EGRESS_ALLOWED_PORTS:-80,443}
+      SANDBOX_EGRESS_MAX_BYTES_PER_EXEC: ${SANDBOX_EGRESS_MAX_BYTES_PER_EXEC:-524288000}
+    volumes:
+      - ./data/sandbox:/var/lib/claude-sandbox
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8090/health >/dev/null || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 10
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  claude-share:
+    image: ${IMAGE_REPO:-arxuan123/claude-share}:${IMAGE_TAG:-latest}
+    container_name: claude-share
+    restart: unless-stopped
+    stop_grace_period: 60s
+    networks:
+      - default
+      - sandbox_net
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "${GATEWAY_PORT:-8080}:8080"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      GIN_MODE: release
+      ADDRESS: 0.0.0.0:8080
+      ADMIN_DIST_DIR: /app/web/admin
+      MYSQL_DSN: ${MYSQL_USER:-root}:${MYSQL_PASSWORD:-claude123456}@tcp(${MYSQL_HOST:-mysql}:${MYSQL_PORT:-3306})/${MYSQL_DATABASE:-claude_gateway}?charset=utf8mb4&parseTime=True&loc=Local
+      REDIS_ADDR: ${REDIS_HOST:-redis}:${REDIS_PORT:-6379}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      REDIS_DB: ${REDIS_DB:-1}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      LICENSE_KEY: ${LICENSE_KEY:?请先在 .env 里填写授权码 LICENSE_KEY（或运行 ./install.sh）}
+      ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET:-}
+      ADMIN_JWT_EXPIRE_MIN: ${ADMIN_JWT_EXPIRE_MIN:-720}
+      # 默认用本机沙箱；沙箱部署在另一台服务器时在 .env 里改 SANDBOX_URL
+      SANDBOX_URL: ${SANDBOX_URL:-http://sandbox:8090}
+      SANDBOX_TOKEN: ${SANDBOX_TOKEN:-}
+      SANDBOX_CERT_SHA256: ${SANDBOX_CERT_SHA256:-}
+      # Agent 与沙箱参数（不在管理后台显示）
+      AGENT_TOOLS_ENABLED: ${AGENT_TOOLS_ENABLED:-true}
+      BASH_TOOL_ENABLED: ${BASH_TOOL_ENABLED:-true}
+      AGENT_MAX_STEPS: ${AGENT_MAX_STEPS:-20}
+      BASH_TIMEOUT_SEC: ${BASH_TIMEOUT_SEC:-90}
+      SANDBOX_EGRESS_ENABLED: ${SANDBOX_EGRESS_ENABLED:-true}
+      SANDBOX_EGRESS_MODE: ${SANDBOX_EGRESS_MODE:-denylist}
+      SANDBOX_EGRESS_ALLOWED_DOMAINS: ${SANDBOX_EGRESS_ALLOWED_DOMAINS:-}
+      SANDBOX_EGRESS_BLOCKED_DOMAINS: ${SANDBOX_EGRESS_BLOCKED_DOMAINS:-}
+      SANDBOX_EGRESS_MAX_BYTES_PER_EXEC: ${SANDBOX_EGRESS_MAX_BYTES_PER_EXEC:-524288000}
+      SESSIONS: ${SESSIONS:-}
+      FILE_STORE_DIR: /var/lib/claude-files
+    volumes:
+      - ./data/files:/var/lib/claude-files
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+networks:
+  default:
+  sandbox_net:
+    # 离线内网：仅 claude-share 与 sandbox 互通，物理断网且与 mysql / redis 隔离
+    internal: true
+  egress_net:
+    # 离线出口内网：仅 sandbox 与独立 warp 容器互通，sandbox 自身无公网路由，天然 Fail-Closed
+    internal: true
+  warp_wan_net:
+    # 仅 warp 出口容器挂载，用于建立 Cloudflare WARP 隧道访问公网
